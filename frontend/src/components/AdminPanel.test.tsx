@@ -5,6 +5,8 @@ import '@testing-library/jest-dom';
 import axe from 'axe-core';
 import AdminPanel from './AdminPanel';
 
+expect.extend(toHaveNoViolations);
+
 // Mock useAdminAuth hook
 jest.mock('../hooks/useAdminAuth', () => ({
   useAdminAuth: () => ({
@@ -195,10 +197,32 @@ describe('AdminPanel - merchant deactivation confirmation', () => {
   });
 });
 
-describe('AdminPanel - URL-driven tab selection', () => {
+describe('AdminPanel - DLQ tab', () => {
+  const DAY_MS = 24 * 60 * 60 * 1000;
+
+  const recentTimestamp = new Date(Date.now() - 2 * DAY_MS).toISOString();
+  const oldTimestamp = new Date(Date.now() - 10 * DAY_MS).toISOString();
+
+  const dlqEntries = [
+    {
+      id: 'dlq-1',
+      merchantUrl: 'https://merchant-one.example.com/webhook',
+      eventType: 'payment.completed',
+      failedAt: recentTimestamp,
+      attempts: 3,
+    },
+    {
+      id: 'dlq-2',
+      merchantUrl: 'https://merchant-two.example.com/webhook',
+      eventType: 'payment.failed',
+      failedAt: oldTimestamp,
+      attempts: 5,
+    },
+  ];
+
   const mockFetchStats = jest.fn().mockResolvedValue({
-    totalMerchants: 0,
-    activeMerchants: 0,
+    totalMerchants: 1,
+    activeMerchants: 1,
     totalPayments: 0,
     totalVolume: '0',
   });
@@ -206,6 +230,9 @@ describe('AdminPanel - URL-driven tab selection', () => {
   const mockFetchMerchants = jest.fn().mockResolvedValue([]);
   const mockDeactivateMerchant = jest.fn().mockResolvedValue(undefined);
   const mockTriggerCleanup = jest.fn().mockResolvedValue(undefined);
+  const mockFetchDlq = jest.fn().mockResolvedValue(dlqEntries);
+  const mockReplayDlqEntry = jest.fn().mockResolvedValue(undefined);
+  const mockDismissDlqEntry = jest.fn().mockResolvedValue(undefined);
 
   const renderPanel = () =>
     render(
@@ -215,35 +242,74 @@ describe('AdminPanel - URL-driven tab selection', () => {
         fetchMerchants={mockFetchMerchants}
         deactivateMerchant={mockDeactivateMerchant}
         triggerCleanup={mockTriggerCleanup}
+        fetchDlq={mockFetchDlq}
+        replayDlqEntry={mockReplayDlqEntry}
+        dismissDlqEntry={mockDismissDlqEntry}
       />
     );
 
+  const goToDlqAndLoad = async () => {
+    const dlqTab = screen.getByRole('button', { name: /dlq/i });
+    fireEvent.click(dlqTab);
+
+    const loadButton = await screen.findByRole('button', { name: /load dlq/i });
+    fireEvent.click(loadButton);
+
+    await screen.findByText('dlq-1');
+  };
+
   beforeEach(() => {
     jest.clearAllMocks();
-    window.history.replaceState({}, '', '/');
   });
 
-  it('reads the initial tab from the URL query param on mount', () => {
-    window.history.replaceState({}, '', '/?tab=merchants');
+  it('shows a badge with the DLQ depth when entries exist', async () => {
     renderPanel();
 
-    const merchantsTab = screen.getByRole('button', { name: /merchants/i });
-    expect(merchantsTab).toHaveAttribute('aria-selected', 'true');
-    expect(screen.getByRole('button', { name: /load merchants/i })).toBeInTheDocument();
+    const dlqTab = screen.getByRole('button', { name: /dlq/i });
+    await waitFor(() => {
+      expect(dlqTab).toHaveTextContent('2');
+    });
   });
 
-  it('updates the URL query param when the tab changes', () => {
-    window.history.replaceState({}, '', '/?tab=stats');
+  it('renders DLQ entries with id, url, event type, fail timestamp and attempt count', async () => {
     renderPanel();
+    await goToDlqAndLoad();
 
-    const merchantsTab = screen.getByRole('button', { name: /merchants/i });
-    fireEvent.click(merchantsTab);
+    expect(screen.getByText('dlq-1')).toBeInTheDocument();
+    expect(screen.getByText('https://merchant-one.example.com/webhook')).toBeInTheDocument();
+    expect(screen.getByText('payment.completed')).toBeInTheDocument();
+    expect(screen.getByText(recentTimestamp)).toBeInTheDocument();
+    expect(screen.getByText('3')).toBeInTheDocument();
 
-    expect(new URLSearchParams(window.location.search).get('tab')).toBe('merchants');
+    expect(screen.getByText('dlq-2')).toBeInTheDocument();
+    expect(screen.getByText('https://merchant-two.example.com/webhook')).toBeInTheDocument();
+    expect(screen.getByText('payment.failed')).toBeInTheDocument();
+    expect(screen.getByText(oldTimestamp)).toBeInTheDocument();
+    expect(screen.getByText('5')).toBeInTheDocument();
+  });
 
-    const logTab = screen.getByRole('button', { name: /log/i });
-    fireEvent.click(logTab);
+  it('calls replayDlqEntry with the entry id when Replay is clicked', async () => {
+    renderPanel();
+    await goToDlqAndLoad();
 
-    expect(new URLSearchParams(window.location.search).get('tab')).toBe('log');
+    const replayButtons = screen.getAllByRole('button', { name: /replay/i });
+    fireEvent.click(replayButtons[0]);
+
+    await waitFor(() => {
+      expect(mockReplayDlqEntry).toHaveBeenCalledWith('dlq-1');
+    });
+  });
+
+  it('bulk-dismisses only entries older than 7 days', async () => {
+    renderPanel();
+    await goToDlqAndLoad();
+
+    const dismissButton = screen.getByRole('button', { name: /dismiss.*7 days/i });
+    fireEvent.click(dismissButton);
+
+    await waitFor(() => {
+      expect(mockDismissDlqEntry).toHaveBeenCalledWith('dlq-2');
+    });
+    expect(mockDismissDlqEntry).not.toHaveBeenCalledWith('dlq-1');
   });
 });

@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT
 require('dotenv').config();
+require('./logger').installLogger('indexer');
 const { SorobanRpc, Networks } = require('@stellar/stellar-sdk');
 const { Pool } = require('pg');
 const express = require('express');
 const crypto = require('crypto');
+const { createPollErrorTracker, parseThreshold } = require('./pollErrors');
 
 const REQUEST_ID_HEADER = 'X-Request-ID';
 
@@ -31,25 +33,10 @@ const {
   EVENTS_RETENTION_DAYS = 90,
 } = process.env;
 
-const connectionTimeoutMillis = Number(DB_CONNECTION_TIMEOUT_MS) || 5000;
-const idleTimeoutMillis = Number(DB_IDLE_TIMEOUT_MS) || 30000;
+// BE-062: escalate after N back-to-back poll failures.
+const pollErrors = createPollErrorTracker(parseThreshold(MAX_CONSECUTIVE_POLL_ERRORS));
 
-const db = new Pool({
-  connectionString: DATABASE_URL,
-  connectionTimeoutMillis,
-  idleTimeoutMillis,
-});
-
-db.on('error', (err) => {
-  if (err && (err.code === 'ETIMEDOUT' || /timeout/i.test(err.message || ''))) {
-    console.error(
-      `[DB] PostgreSQL connection timeout exceeded after ${connectionTimeoutMillis}ms:`,
-      err.message
-    );
-  } else {
-    console.error('[DB] Unexpected PostgreSQL pool error:', err && err.message);
-  }
-});
+const db = new Pool({ connectionString: DATABASE_URL });
 const app = express();
 
 // Correlation ID middleware: read or generate X-Request-ID, echo it back,
@@ -81,7 +68,7 @@ function trackOperation() {
   };
 }
 
-async function gracefulShutdown(signal) {
+async function gracefulShutdown(signal, exitCode = 0) {
   if (shuttingDown) return;
   shuttingDown = true;
   console.log(`Received ${signal}, starting graceful shutdown (timeout ${SHUTDOWN_TIMEOUT_MS}ms)`);
@@ -113,7 +100,11 @@ async function gracefulShutdown(signal) {
   }
 
   console.log('Graceful shutdown complete');
-  process.exit(0);
+  process.exit(exitCode);
+}
+
+function gracefulShutdownWithCode(code) {
+  return gracefulShutdown('POLL_FAILURE', code);
 }
 
 process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
@@ -161,6 +152,32 @@ app.get('/events/:type', async (req, res) => {
 app.listen(PORT, () => console.log(`API listening on port ${PORT}`));
 
 // ── Indexer ───────────────────────────────────────────────────────────────────
+
+// Event types the indexer persists and exposes via the REST API. Events whose
+// topic[0] is not listed here are ignored during polling.
+const WATCHED_EVENTS = [
+  'subscription_created',
+  'payment_archived',
+];
+
+// Normalize a raw topic[0] value (string, Buffer, or ScVal-like object) into a
+// canonical event type name.
+function extractEventType(topic0) {
+  if (topic0 == null) return 'unknown';
+  let raw;
+  if (typeof topic0 === 'string') {
+    raw = topic0;
+  } else if (typeof topic0.toString === 'function') {
+    raw = topic0.toString();
+  } else {
+    raw = String(topic0);
+  }
+  return raw.trim().toLowerCase() || 'unknown';
+}
+
+function isWatchedEvent(type) {
+  return WATCHED_EVENTS.includes(type);
+}
 
 async function getLastIndexedLedger() {
   const { rows } = await db.query('SELECT MAX(ledger) AS last FROM events');
@@ -326,16 +343,33 @@ async function poll() {
 
     for (const event of response.events) {
       if (shuttingDown) break;
+      const type = extractEventType(event.topic?.[0]);
+      if (!isWatchedEvent(type)) {
+        continue;
+      }
       const done = trackOperation();
       try {
-        await saveEvent({
+        const eventType = event.topic[0]?.toString() ?? 'unknown';
+        if (!WATCHED_EVENT_TYPES.has(eventType)) {
+          continue;
+        }
+
+        const normalized = {
           ledger: event.ledger,
           txHash: event.txHash,
           contractId: event.contractId,
-          type: event.topic[0]?.toString() ?? 'unknown',
+          type,
           topic: event.topic.map(t => t.toString()),
           value: event.value,
-        });
+        };
+
+        await saveEvent(normalized);
+
+        if (eventType === 'payment_archived') {
+          await handlePaymentArchived(normalized);
+        } else if (eventType === 'token_allowlist_updated') {
+          await handleTokenAllowlistUpdated(normalized);
+        }
       } finally {
         done();
       }
@@ -346,6 +380,18 @@ async function poll() {
     }
   } catch (err) {
     logErrorWithRequestId(pollRequestId, 'Poll error:', err.message);
+    if (pollErrors.recordError()) {
+      console.error(
+        `[CRITICAL] Indexer poll failed ${pollErrors.count} consecutive times ` +
+          `(threshold ${pollErrors.threshold}). Last error: ${err.message}`
+      );
+      if (EXIT_ON_POLL_FAILURE !== 'false') {
+        console.error('[CRITICAL] Exiting so the orchestrator can restart the indexer.');
+        await gracefulShutdownWithCode(1);
+        return;
+      }
+      pollErrors.recordSuccess();
+    }
   }
 
   if (shuttingDown) return;
