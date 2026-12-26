@@ -21,6 +21,7 @@ const { Horizon } = require("@stellar/stellar-sdk");
 const config = require("./config");
 const { Metrics } = require("./metrics");
 const { alert } = require("./alerts");
+const { redact } = require("./redact");
 
 // ── Log redaction helpers ──────────────────────────────────────────────────
 
@@ -256,7 +257,7 @@ async function handleEventInner(event) {
         await alert(
           "large_payment",
           `Large payment detected: ${amount.toString()} units`,
-          { amount: amount.toString(), event_id: event.id }
+          redact({ amount: amount.toString(), event_id: event.id })
         );
       }
       break;
@@ -374,14 +375,14 @@ async function poll() {
     }
 
     if (records.length > 0) {
-      console.log(`[monitor] Processed ${records.length} event(s). cursor=${cursor}`);
+      console.log(redact(`[monitor] Processed ${records.length} event(s). cursor=${cursor}`));
     }
 
     await checkAnomalies();
   } catch (err) {
     // Record the failed poll as a transaction error.
     metrics.recordTransaction(false);
-    console.error("[monitor] Poll error:", err.message);
+    console.error("[monitor] Poll error:", redact(err.message));
   }
 
   scheduleNextPoll();
@@ -563,13 +564,17 @@ async function gracefulShutdown(signal) {
   process.exit(0);
 }
 
-process.on("SIGTERM", () => gracefulShutdown("SIGTERM"));
-process.on("SIGINT", () => gracefulShutdown("SIGINT"));
+// Only start the service when run directly, so tests can import the module
+// without opening network connections or timers.
+if (require.main === module) {
+  process.on("SIGTERM", () => gracefulShutdown("SIGTERM"));
+  process.on("SIGINT", () => gracefulShutdown("SIGINT"));
 
-main().catch((err) => {
-  console.error("[monitor] Fatal error:", err);
-  process.exit(1);
-});
+  main().catch((err) => {
+    console.error("[monitor] Fatal error:", err);
+    process.exit(1);
+  });
+}
 
 // SEC-023: expose the redaction helper for unit testing.
-module.exports = { redactUrl };
+module.exports = { redactUrl, checkAnomalies, metrics };
