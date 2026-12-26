@@ -16,6 +16,8 @@ interface CacheEntry<T> {
 export class AnalyticsCache {
   private store = new Map<string, CacheEntry<unknown>>();
   private ttlMs: number;
+  private _hitCount = 0;
+  private _missCount = 0;
 
   /**
    * @param ttlSeconds Time-to-live for cached entries in seconds. `0` disables caching.
@@ -48,6 +50,7 @@ export class AnalyticsCache {
       this.store.delete(key);
       return undefined;
     }
+    this._hitCount++;
     return entry.value as T;
   }
 
@@ -65,6 +68,7 @@ export class AnalyticsCache {
   async getOrCompute<T>(key: string, loader: () => Promise<T>): Promise<T> {
     const cached = this.get<T>(key);
     if (cached !== undefined) return cached;
+    this._missCount++;
     const value = await loader();
     this.set(key, value);
     return value;
@@ -78,6 +82,21 @@ export class AnalyticsCache {
   /** Current number of cached entries (for diagnostics). */
   get size(): number {
     return this.store.size;
+  }
+
+  /** Number of successful cache lookups (for diagnostics). */
+  get hitCount(): number {
+    return this._hitCount;
+  }
+
+  /** Number of cache misses recorded by `getOrCompute` (for diagnostics). */
+  get missCount(): number {
+    return this._missCount;
+  }
+
+  /** Snapshot of cache metrics (for diagnostics / health endpoints). */
+  get stats(): { size: number; hitCount: number; missCount: number } {
+    return { size: this.store.size, hitCount: this._hitCount, missCount: this._missCount };
   }
 }
 
