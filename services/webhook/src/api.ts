@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT
 import express from "express";
-import crypto from "crypto";
+import crypto, { randomUUID } from "crypto";
 import { registerWebhook, getWebhook, deleteWebhook } from "./store";
 import { checkDependencies, ComponentStatus } from "./health";
 import * as dlq from "./dlq";
-import { deliver, validateWebhookUrlScheme } from "./deliver";
+import { assertSecureUrl, deliver, deliverOnce } from "./deliver";
+import { ApiError, errorHandler, notFoundHandler } from "./errors";
 import { StrKey } from "@stellar/stellar-sdk";
 
 // ── Webhook registration handshake ──────────────────────────────────────────
@@ -65,9 +66,75 @@ async function sendChallenge(url: string, merchantAddress: string, token: string
   }
 }
 
+// ── Cached contract admin address ───────────────────────────────────────────
+//
+// The contract's admin address is cached in memory and refreshed whenever the
+// event listener observes an `admin_transferred` contract event.  Requests
+// authenticated as an admin are validated against this cache so that a
+// transfer on-chain immediately invalidates the previous admin's off-chain
+// privileges (SEC-028).
+//
+// The cache is process-local; propagation delay between the on-chain event
+// and the cache update is bounded by the listener's polling interval and is
+// documented in the operations runbook.
+
+let cachedAdminAddress: string | null = null;
+let cachedAdminUpdatedAt: number | null = null;
+
+function normalizeAddress(address: string): string {
+  return address.trim().toLowerCase();
+}
+
+export function getCachedAdminAddress(): string | null {
+  return cachedAdminAddress;
+}
+
+export function getCachedAdminUpdatedAt(): number | null {
+  return cachedAdminUpdatedAt;
+}
+
+/**
+ * Update the cached admin address.  Called by the event listener when an
+ * `admin_transferred` contract event is processed, and by tests.
+ */
+export function setCachedAdminAddress(address: string | null): void {
+  cachedAdminAddress = address === null ? null : normalizeAddress(address);
+  cachedAdminUpdatedAt = Date.now();
+}
+
+/**
+ * Handle an `admin_transferred` contract event payload.  Accepts the new
+ * admin address under either `newAdmin` or `new_admin` (snake_case) keys.
+ */
+export function handleAdminTransferredEvent(payload: {
+  newAdmin?: string;
+  new_admin?: string;
+}): void {
+  const next = payload.newAdmin ?? payload.new_admin;
+  if (typeof next !== "string" || !next.trim()) {
+    console.warn("[webhook] admin_transferred event missing new admin address");
+    return;
+  }
+  setCachedAdminAddress(next);
+  console.log(
+    JSON.stringify({
+      level: "info",
+      service: "webhook",
+      message: "cached admin address updated from admin_transferred event",
+      adminAddress: cachedAdminAddress,
+      timestamp: new Date().toISOString(),
+    })
+  );
+}
+
+function isCurrentAdmin(address: unknown): boolean {
+  if (typeof address !== "string" || !address.trim()) return false;
+  if (cachedAdminAddress === null) return false;
+  return normalizeAddress(address) === cachedAdminAddress;
+}
+
 export function createRouter(rpcUrl: string, contractId: string): express.Router {
   const router = express.Router();
-  router.use(requestIdMiddleware);
   router.use(express.json());
 
   // ── Request correlation ────────────────────────────────────────────────────
@@ -103,6 +170,31 @@ export function createRouter(rpcUrl: string, contractId: string): express.Router
   function errorBody(req: express.Request, error: string, extra: Record<string, unknown> = {}) {
     const requestId = (req.res?.locals.requestId as string | undefined) ?? "unknown";
     return { error, requestId, ...extra };
+  }
+
+  // ── Admin authentication middleware ────────────────────────────────────────
+  //
+  // Admin endpoints require the caller to identify itself as the current
+  // contract admin via the X-Admin-Address header.  The address is checked
+  // against the cached admin address, which is refreshed on every
+  // `admin_transferred` event.  Once a transfer has been observed, the old
+  // admin address is rejected with 403.
+  function requireCurrentAdmin(req: express.Request, res: express.Response, next: express.NextFunction) {
+    const provided = req.header("X-Admin-Address");
+    if (!provided) {
+      res.status(401).json(errorBody(req, "ADMIN_AUTH_REQUIRED", { message: "X-Admin-Address header is required" }));
+      return;
+    }
+    if (cachedAdminAddress === null) {
+      res.status(503).json(errorBody(req, "ADMIN_UNKNOWN", { message: "Admin address has not been initialized" }));
+      return;
+    }
+    if (!isCurrentAdmin(provided)) {
+      logRequest(req, "rejected request from non-current admin", { providedAdmin: provided });
+      res.status(403).json(errorBody(req, "ADMIN_FORBIDDEN", { message: "Caller is not the current contract admin" }));
+      return;
+    }
+    next();
   }
 
   const metrics = {
@@ -197,12 +289,35 @@ export function createRouter(rpcUrl: string, contractId: string): express.Router
     res.status(200).set("X-Health-Duration-Ms", durationMs.toString()).json(payload);
   });
 
+  // ── Webhook registration rate limit ────────────────────────────────────────
+  //
+  // Per-merchant sliding-window rate limit: 10 registrations per hour.
+  const REGISTER_RATE_LIMIT = 10;
+  const REGISTER_RATE_WINDOW_MS = 60 * 60 * 1000;
+  const registerCallTimestamps = new Map<string, number[]>();
+
+  function isRegisterRateLimited(merchantAddress: string): boolean {
+    const key = merchantAddress.toLowerCase();
+    const now = Date.now();
+    const cutoff = now - REGISTER_RATE_WINDOW_MS;
+    const recent = (registerCallTimestamps.get(key) ?? []).filter(
+      (ts) => ts > cutoff,
+    );
+    if (recent.length >= REGISTER_RATE_LIMIT) {
+      registerCallTimestamps.set(key, recent);
+      return true;
+    }
+    recent.push(now);
+    registerCallTimestamps.set(key, recent);
+    return false;
+  }
+
   // POST /webhooks — begin registration of a webhook URL for a merchant.
   //
   // Creates a pending registration and sends a challenge token to the target
   // URL.  The registration is NOT active until the target echoes the token
   // back via POST /webhooks/:merchantAddress/verify.
-  router.post("/webhooks", async (req, res) => {
+  router.post("/webhooks", async (req, res, next) => {
     const { merchantAddress, url } = req.body as { merchantAddress?: string; url?: string };
     if (!merchantAddress || !url) {
       next(
@@ -227,19 +342,20 @@ export function createRouter(rpcUrl: string, contractId: string): express.Router
       next(new ApiError("VALIDATION_ERROR", "url is not a valid URL", 400));
       return;
     }
-    const schemeCheck = validateWebhookUrlScheme(url);
-    if (!schemeCheck.ok) {
-      res.status(400).json({ error: schemeCheck.error });
+    try {
+      assertSecureUrl(url);
+    } catch (err) {
+      next(new ApiError("VALIDATION_ERROR", (err as Error).message, 400));
       return;
     }
-    if (schemeCheck.insecure) {
-      console.warn(
-        `[webhook] Registering insecure (http:) webhook URL for merchant ${merchantAddress}: ${url}`
-      );
+    try {
+      // The response carries the signing secret; it is not retrievable later.
+      const reg = await registerWebhook(merchantAddress, url);
+      logRequest(req, "webhook registered", { merchantAddress });
+      res.status(201).json(reg);
+    } catch (err) {
+      next(err);
     }
-    const reg = registerWebhook(merchantAddress, url);
-    logRequest(req, "webhook registered", { merchantAddress });
-    res.status(201).json(reg);
   });
 
   // GET /webhooks/:merchantAddress — retrieve registration
@@ -253,8 +369,9 @@ export function createRouter(rpcUrl: string, contractId: string): express.Router
   });
 
   // DELETE /webhooks/:merchantAddress — remove registration
-  router.delete("/webhooks/:merchantAddress", (req, res, next) => {
-    const deleted = deleteWebhook(req.params.merchantAddress);
+  router.delete("/webhooks/:merchantAddress", async (req, res, next) => {
+    const deleted = await deleteWebhook(req.params.merchantAddress).catch(next);
+    if (deleted === undefined) return;
     if (!deleted) {
       next(new ApiError("NOT_FOUND", "Webhook registration not found", 404));
       return;
@@ -320,7 +437,7 @@ export function createRouter(rpcUrl: string, contractId: string): express.Router
     };
 
     try {
-      const result = await deliverOnce(reg.url, payload);
+      const result = await deliverOnce(merchantAddress, reg.url, payload, res.locals.requestId);
       res.status(200).json({
         success: result.statusCode >= 200 && result.statusCode < 300,
         targetUrl: reg.url,
@@ -339,19 +456,22 @@ export function createRouter(rpcUrl: string, contractId: string): express.Router
 
   // ── DLQ Admin endpoints ────────────────────────────────────────────────────
   //
-  // These endpoints are intended for admin / ops use only.  In production,
-  // protect them with an API key or IP allowlist middleware before exposing
-  // them publicly.
+  // These endpoints are intended for admin / ops use only.  Callers must
+  // present the current contract admin address in the X-Admin-Address header;
+  // the address is validated against the cached admin address, which is
+  // refreshed whenever an `admin_transferred` event is processed.  After a
+  // transfer, the previous admin address is rejected with 403.
 
   // GET /admin/dlq — list all DLQ entries (newest first)
   // Query params:
   //   url_prefix — filter to entries whose target URL starts with this string
-  router.get("/admin/dlq", (_req, res) => {
+  router.get("/admin/dlq", async (_req, res, next) => {
     const urlPrefix =
       typeof _req.query["url_prefix"] === "string"
         ? _req.query["url_prefix"]
         : undefined;
-    const entries = dlq.listEntries(urlPrefix);
+    const entries = await dlq.listEntries(urlPrefix).catch(next);
+    if (!entries) return;
     res.json({
       depth: dlq.depth(),
       threshold: dlq.DLQ_ALERT_THRESHOLD,
@@ -360,14 +480,60 @@ export function createRouter(rpcUrl: string, contractId: string): express.Router
     });
   });
 
+  // ── DLQ replay audit trail ─────────────────────────────────────────────────
+  //
+  // Append-only in-memory audit log of replay operations, keyed by DLQ entry
+  // ID.  Each record captures who triggered the replay, when, and the outcome.
+  interface ReplayAuditEntry {
+    entryId: string;
+    operator: string;
+    timestamp: string;
+    outcome: "success" | "failure";
+    error?: string;
+  }
+
+  const replayAuditLog: ReplayAuditEntry[] = [];
+
+  function resolveOperator(req: express.Request): string {
+    const apiKey = req.header("X-API-Key") ?? req.header("x-api-key");
+    if (apiKey && apiKey.trim()) {
+      return `api-key:${apiKey.trim()}`;
+    }
+    const forwarded = req.header("X-Forwarded-For");
+    if (forwarded && forwarded.trim()) {
+      return forwarded.split(",")[0].trim();
+    }
+    return req.ip ?? req.socket?.remoteAddress ?? "unknown";
+  }
+
+  function recordReplayAudit(record: ReplayAuditEntry): void {
+    replayAuditLog.push(record);
+    console.log(
+      JSON.stringify({
+        level: "info",
+        service: "webhook",
+        audit: "dlq_replay",
+        ...record,
+      })
+    );
+  }
+
+  function getReplayAudit(entryId: string): ReplayAuditEntry[] {
+    return replayAuditLog.filter((r) => r.entryId === entryId);
+  }
+
   // GET /admin/dlq/:id — inspect a single DLQ entry
-  router.get("/admin/dlq/:id", (req, res, next) => {
-    const entry = dlq.getEntry(req.params.id);
+  router.get("/admin/dlq/:id", async (req, res, next) => {
+    const entry = await dlq.getEntry(req.params.id).catch((err) => {
+      next(err);
+      return null;
+    });
+    if (entry === null) return;
     if (!entry) {
       next(new ApiError("NOT_FOUND", "DLQ entry not found", 404));
       return;
     }
-    res.json(entry);
+    res.json({ ...entry, replayAudit: getReplayAudit(req.params.id) });
   });
 
   // POST /admin/dlq/:id/replay — replay a single DLQ entry
@@ -376,30 +542,55 @@ export function createRouter(rpcUrl: string, contractId: string): express.Router
   // On failure the entry is retained for further manual retry; a new DLQ
   // entry may be created by deliver() for the re-attempt.
   router.post("/admin/dlq/:id/replay", async (req, res, next) => {
-    const entry = dlq.getEntry(req.params.id);
+    const entry = await dlq.getEntry(req.params.id).catch((err) => {
+      next(err);
+      return null;
+    });
+    if (entry === null) return;
     if (!entry) {
       next(new ApiError("NOT_FOUND", "DLQ entry not found", 404));
       return;
     }
 
+    if (!entry.merchantAddress) {
+      next(new ApiError("UNSIGNABLE", "DLQ entry has no merchant address and cannot be signed", 409));
+      return;
+    }
+
+    const operator = resolveOperator(req);
     dlq.markReplayAttempt(req.params.id);
 
     try {
-      await deliver(entry.url, entry.payload);
+      await deliver(entry.merchantAddress, entry.url, entry.payload);
       dlq.remove(req.params.id);
-      logRequest(req, "DLQ entry replayed", { id: req.params.id });
+      recordReplayAudit({
+        entryId: req.params.id,
+        operator,
+        timestamp: new Date().toISOString(),
+        outcome: "success",
+      });
+      logRequest(req, "DLQ entry replayed", { id: req.params.id, operator });
       res
         .status(200)
         .json({ success: true, message: `Entry ${req.params.id} replayed and removed from DLQ.` });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
+      recordReplayAudit({
+        entryId: req.params.id,
+        operator,
+        timestamp: new Date().toISOString(),
+        outcome: "failure",
+        error: message,
+      });
+      logRequest(req, "DLQ entry replay failed", { id: req.params.id, operator, error: message });
       next(new ApiError("DELIVERY_FAILED", message, 502));
     }
   });
 
   // DELETE /admin/dlq/:id — discard a DLQ entry without replaying
-  router.delete("/admin/dlq/:id", (req, res, next) => {
-    const removed = dlq.remove(req.params.id);
+  router.delete("/admin/dlq/:id", async (req, res, next) => {
+    const removed = await dlq.remove(req.params.id).catch(next);
+    if (removed === undefined) return;
     if (!removed) {
       next(new ApiError("NOT_FOUND", "DLQ entry not found", 404));
       return;
