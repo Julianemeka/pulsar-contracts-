@@ -417,6 +417,10 @@ export function createAnalyticsRouter(databaseUrl: string): express.Router {
     }
   });
 
+  router.get("/analytics/admin/status", (_req, res) => {
+    res.json({ admin_address: adminCache.get() });
+  });
+
   return router;
 }
 

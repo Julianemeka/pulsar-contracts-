@@ -236,6 +236,22 @@ export function createApp(env = process.env) {
   return app;
 }
 
+export async function startAdminSubscription() {
+  try {
+    cachedAdminAddress = await getCurrentAdmin();
+  } catch (err) {
+    console.error("Failed to fetch current admin address:", err);
+  }
+
+  return subscribeToAdminTransfers((event) => {
+    const previous = cachedAdminAddress;
+    const next = handleAdminTransferred(event);
+    console.log(
+      `Admin transfer event received: ${previous ?? "unknown"} -> ${next ?? "unknown"}`
+    );
+  });
+}
+
 const app = createApp();
 
 const PORT = process.env.PORT || 3000;

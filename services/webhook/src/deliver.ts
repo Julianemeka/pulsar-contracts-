@@ -54,6 +54,7 @@ export function filterEventData(
 
 const MAX_ATTEMPTS = 5;
 const BASE_DELAY_MS = 1_000;
+const REQUEST_TIMEOUT_MS = 10_000;
 
 /**
  * Default maximum number of webhook deliveries that may be in flight at once.
@@ -274,6 +275,13 @@ function post(
     if (requestId) {
       headers["X-Request-ID"] = requestId;
     }
+    let settled = false;
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      fn();
+    };
+
     const req = lib.request(
       {
         hostname: parsed.hostname,
@@ -293,10 +301,23 @@ function post(
           }
           resolve();
         });
-        res.on("error", reject);
+        res.on("error", (err) => finish(() => reject(err)));
       },
     );
-    req.on("error", reject);
+
+    // Abort requests to targets that accept the connection but never respond,
+    // so the delivery does not hang and the retry logic in deliver() triggers.
+    req.setTimeout(REQUEST_TIMEOUT_MS, () => {
+      req.destroy();
+      finish(() =>
+        reject(
+          new Error(
+            `Webhook request timed out after ${REQUEST_TIMEOUT_MS}ms`,
+          ),
+        ),
+      );
+    });
+    req.on("error", (err) => finish(() => reject(err)));
     req.write(body);
     req.end();
   });
